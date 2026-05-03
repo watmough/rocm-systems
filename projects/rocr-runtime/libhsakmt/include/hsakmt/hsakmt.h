@@ -1366,6 +1366,24 @@ hsaKmtMemoryGetCpuAddr(
   HSAuint64* cpu_addr // OUT
 );
 
+/**
+ * Export the current topology to a JSON file for validation and debugging.
+ * This exports all discovered node properties, memory banks, caches,
+ * and I/O links in a human-readable format.
+ *
+ * Controlled by HSA_TOPO_EXPORT env var (filename path) or this explicit call.
+ * The function is safe to call multiple times.
+ *
+ * Return:
+ *   HSAKMT_STATUS_SUCCESS - topology exported successfully
+ *   HSAKMT_STATUS_INVALID_PARAMETER - filename is NULL or topology not initialized
+ */
+HSAKMT_STATUS
+HSAKMTAPI
+hsaKmtExportTopologyJson(
+    const char* filename // IN
+);
+
 #ifdef __cplusplus
 }   //extern "C"
 #endif

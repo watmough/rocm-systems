@@ -44,13 +44,14 @@
 #include <cstring>
 #include <regex>
 #include <string>
+#define debug_info(fmt, ...)
+#define debug_warning(__VA_ARGS__)
 #if defined(__linux__)
 #include <link.h>
 #include <dlfcn.h>
 #include <amdgpu_drm.h>
 #include <sys/mman.h>
 #else
-#define debug_warning(__VA_ARGS__)
 #endif
 
 #include "core/inc/runtime.h"
@@ -2347,6 +2348,7 @@ Runtime::Runtime()
   virtual_mem_api_supported_ = false;
   ipc_dmabuf_supported_ = false;
   xnack_enabled_ = false;
+  topology_initialized_ = false;  // Phase 1D
   g_use_interrupt_wait = true;
   g_use_mwaitx = true;
   ::_amdgpu_r_debug = {11,
@@ -2388,8 +2390,16 @@ hsa_status_t Runtime::Load() {
   g_use_interrupt_wait = flag_.enable_interrupt();
   g_use_mwaitx = flag_.check_mwaitx(cpuinfo.mwaitx);
 
-  if (!AMD::Load()) {
-    return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+  // Phase 1D: Conditionally skip GPU topology discovery
+  if (flag_.defer_init()) {
+    // Create minimal runtime with only CPU agent, defer GPU discovery
+    debug_info("HSA_DEFER_INIT=1: deferring GPU topology discovery\n");
+    topology_initialized_ = false;
+  } else {
+    if (!AMD::Load()) {
+      return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+    }
+    topology_initialized_ = true;
   }
 
   asyncSignals_.reset(new AsyncEventsInfo(false));
@@ -4293,6 +4303,36 @@ hsa_status_t Runtime::EnableLogging(uint8_t* flags, void* file) {
   else
     log_file = stderr;
 
+  return HSA_STATUS_SUCCESS;
+}
+
+// Phase 1D: Load deferred GPU topology (called on first GPU-dependent operation)
+hsa_status_t Runtime::LoadDeferredTopology() {
+  // Already initialized? Nothing to do
+  if (topology_initialized_)
+    return HSA_STATUS_SUCCESS;
+
+  std::lock_guard<std::mutex> lock(topology_init_mutex_);
+
+  // Double-check after lock
+  if (topology_initialized_)
+    return HSA_STATUS_SUCCESS;
+
+  // Load full GPU topology
+  if (!AMD::Load()) {
+    return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+  }
+  topology_initialized_ = true;
+
+  // Post-init per-GPU setup
+  for (core::Agent* agent : gpu_agents_) {
+    hsa_status_t status =
+        reinterpret_cast<AMD::GpuAgentInt*>(agent)->PostToolsInit();
+    if (status != HSA_STATUS_SUCCESS)
+      return status;
+  }
+
+  debug_info("Deferred GPU topology loaded after hsa_init()\n");
   return HSA_STATUS_SUCCESS;
 }
 

@@ -35,7 +35,10 @@
 #include <limits.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/sysinfo.h>
+#include <sys/mman.h>
+#include <sys/shm.h>
 #include <xf86drm.h>
 #include <amdgpu.h>
 #include <amdgpu_drm.h>
@@ -73,6 +76,15 @@ typedef struct {
 } node_props_t;
 
 static int processor_vendor = -1;
+
+/* DRM render node range (must match xf86drm.h definitions) */
+#define DRM_FIRST_RENDER_NODE_CONST	128
+#define DRM_LAST_RENDER_NODE_CONST	255
+
+/* Phase 1B: Global tracking of which DRM render nodes were initialized during topology discovery */
+static bool g_topology_drm_init_done[DRM_LAST_RENDER_NODE_CONST + 1 - DRM_FIRST_RENDER_NODE_CONST];
+static bool g_topology_drm_initialized = false;
+
 /* Supported System Vendors */
 enum SUPPORTED_PROCESSOR_VENDORS {
 	GENUINE_INTEL = 0,
@@ -85,6 +97,188 @@ static const char *supported_processor_vendor_name[] = {
 	"AuthenticAMD\n",
 	"\n"			// POWER requires a different search method
 };
+
+/* ==========================================================================
+ * Phase 2: File-Based Topology Cache
+ * ==========================================================================
+ * Layered caching approach:
+ *   1. In-memory TTL cache (single process)
+ *   2. Shared memory cache in /dev/shm (cross-process)
+ */
+
+#define TOPO_CACHE_MAGIC       0x524F4352  /* 'ROCR' */
+#define TOPO_CACHE_VERSION     1
+#define TOPO_CACHE_DIR         "/dev/shm/"
+#define TOPO_CACHE_PREFIX      "rocr_topology_"
+#define TOPO_MEMCACHE_TTL      60
+#define TOPO_SHM_CACHE_TTL     300
+
+/* In-memory cache */
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t kfd_major;
+    uint16_t kfd_minor;
+    uint64_t gen_id;
+    time_t timestamp;
+    uint32_t num_nodes;
+    uint32_t platform_oem;
+    uint32_t platform_id;
+    uint32_t platform_rev;
+} topo_cache_header_t;
+
+static topo_cache_header_t memcache_header;
+static void *memcache_sys_props = NULL;
+static node_props_t **memcache_node_props = NULL;
+static time_t memcache_timestamp;
+static pthread_mutex_t memcache_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Shared memory cache helpers */
+static char *cache_build_shm_path(uint16_t kfd_major, uint16_t kfd_minor, uint64_t gen_id) {
+    static char path[256];
+    snprintf(path, sizeof(path), "%s%s%d_%d_%lu",
+             TOPO_CACHE_DIR, TOPO_CACHE_PREFIX, kfd_major, kfd_minor, (unsigned long)gen_id);
+    return path;
+}
+
+static bool should_use_shm_cache(void) {
+    const char *env = getenv("HSA_TOPO_CACHE");
+    if (!env || env[0] != '1')
+        return false;
+    time_t now = time(NULL);
+    if (difftime(now, memcache_timestamp) > TOPO_MEMCACHE_TTL)
+        return false;
+    return memcache_sys_props != NULL;
+}
+
+static void cache_save_to_shm(uint64_t gen_id) {
+    const char *env = getenv("HSA_TOPO_CACHE");
+    if (!env || env[0] != '1')
+        return;
+
+    char *path = cache_build_shm_path(
+        hsakmt_kfd_version_info.KernelInterfaceMajorVersion,
+        hsakmt_kfd_version_info.KernelInterfaceMinorVersion,
+        gen_id);
+
+    int fd = shm_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0)
+        return;
+
+    /* Write header */
+    write(fd, &memcache_header, sizeof(memcache_header));
+
+    /* Write system props */
+    write(fd, memcache_sys_props, sizeof(HsaSystemProperties));
+
+    /* Write node count */
+    uint32_t num_nodes = memcache_header.num_nodes;
+    write(fd, &num_nodes, sizeof(num_nodes));
+
+    /* Write each node */
+    for (uint32_t n = 0; n < num_nodes && n < memcache_header.num_nodes; n++) {
+        node_props_t *np = memcache_node_props[n];
+        write(fd, &np->node, sizeof(HsaNodeProperties));
+        write(fd, &np->node.NumMemoryBanks, sizeof(uint32_t));
+        if (np->node.NumMemoryBanks > 0)
+            write(fd, np->mem, np->node.NumMemoryBanks * sizeof(HsaMemoryProperties));
+        write(fd, &np->node.NumCaches, sizeof(uint32_t));
+        if (np->node.NumCaches > 0)
+            write(fd, np->cache, np->node.NumCaches * sizeof(HsaCacheProperties));
+        write(fd, &np->node.NumIOLinks, sizeof(uint32_t));
+        if (np->node.NumIOLinks > 0)
+            write(fd, np->link, np->node.NumIOLinks * sizeof(HsaIoLinkProperties));
+    }
+
+    close(fd);
+}
+
+static HSAKMT_STATUS topology_sysfs_get_generation(uint32_t *gen);
+
+static bool cache_load_from_shm(uint64_t *out_gen_id) {
+    const char *env = getenv("HSA_TOPO_CACHE");
+    if (!env || env[0] != '1')
+        return false;
+
+    /* First check in-memory cache */
+    if (should_use_shm_cache())
+        return false;  /* already in memory */
+
+    char *path = cache_build_shm_path(
+        hsakmt_kfd_version_info.KernelInterfaceMajorVersion,
+        hsakmt_kfd_version_info.KernelInterfaceMinorVersion,
+        *out_gen_id);
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return false;
+
+    /* Read header */
+    if (read(fd, &memcache_header, sizeof(memcache_header)) != sizeof(memcache_header)) {
+        close(fd);
+        return false;
+    }
+
+    /* Verify magic and version */
+    if (memcache_header.magic != TOPO_CACHE_MAGIC || memcache_header.version != TOPO_CACHE_VERSION) {
+        close(fd);
+        return false;
+    }
+
+    /* Verify generation_id matches */
+    uint64_t current_gen;
+    if (topology_sysfs_get_generation((uint32_t *)&current_gen) != HSAKMT_STATUS_SUCCESS) {
+        close(fd);
+        return false;
+    }
+    if (current_gen != memcache_header.gen_id) {
+        close(fd);
+        return false;
+    }
+
+    *out_gen_id = memcache_header.gen_id;
+    close(fd);
+    return true;
+}
+
+static void cache_save_to_mem(const HsaSystemProperties *sys_props, node_props_t *nodes, uint32_t count) {
+    pthread_mutex_lock(&memcache_mutex);
+
+    time_t now = time(NULL);
+    if (difftime(now, memcache_timestamp) > TOPO_MEMCACHE_TTL) {
+        /* Expired or first time - allocate new */
+        if (memcache_sys_props)
+            free(memcache_sys_props);
+        if (memcache_node_props) {
+            for (uint32_t i = 0; i < count; i++)
+                if (memcache_node_props[i]) free(memcache_node_props[i]);
+            free(memcache_node_props);
+        }
+
+        memcache_sys_props = malloc(sizeof(HsaSystemProperties));
+        memcpy(memcache_sys_props, sys_props, sizeof(HsaSystemProperties));
+
+        memcache_node_props = calloc(count, sizeof(node_props_t *));
+        for (uint32_t i = 0; i < count; i++) {
+            memcache_node_props[i] = malloc(sizeof(node_props_t));
+            memcpy(memcache_node_props[i], &nodes[i], sizeof(node_props_t));
+        }
+
+        memcache_header.magic = TOPO_CACHE_MAGIC;
+        memcache_header.version = TOPO_CACHE_VERSION;
+        memcache_header.kfd_major = hsakmt_kfd_version_info.KernelInterfaceMajorVersion;
+        memcache_header.kfd_minor = hsakmt_kfd_version_info.KernelInterfaceMinorVersion;
+        memcache_header.num_nodes = sys_props->NumNodes;
+        memcache_header.platform_oem = sys_props->PlatformOem;
+        memcache_header.platform_id = sys_props->PlatformId;
+        memcache_header.platform_rev = sys_props->PlatformRev;
+
+        memcache_timestamp = now;
+    }
+
+    pthread_mutex_unlock(&memcache_mutex);
+}
+
 
 /*
  * KFD Topology Context
@@ -1084,6 +1278,14 @@ static int topology_get_node_props_from_drm(HsaNodeProperties *props)
 		ret = -1;
 		goto err_device_initialize;
 	}
+	/* Phase 1B: Track that this render node was initialized during topology discovery */
+	if (props->DrmRenderMinor >= DRM_FIRST_RENDER_NODE_CONST &&
+	    props->DrmRenderMinor <= DRM_LAST_RENDER_NODE_CONST) {
+		int idx = props->DrmRenderMinor - DRM_FIRST_RENDER_NODE_CONST;
+		g_topology_drm_init_done[idx] = true;
+	}
+	g_topology_drm_initialized = true;
+
 
 	name = amdgpu_get_marketing_name(device_handle);
 	if (name != NULL) {
@@ -2259,6 +2461,19 @@ HSAKMT_STATUS HSAKMTAPI hsaKmtAcquireSystemPropertiesCtx(HsaKFDContext *ctx,
 		goto out;
 	}
 
+	/* Phase 2: Try loading from shared memory cache */
+	{
+		uint64_t gen;
+		if (topology_sysfs_get_generation((uint32_t *)&gen) == HSAKMT_STATUS_SUCCESS &&
+		    cache_load_from_shm(&gen)) {
+			/* Restore from in-memory cache */
+			pthread_mutex_lock(&memcache_mutex);
+			memcpy(SystemProperties, memcache_sys_props, sizeof(HsaSystemProperties));
+			pthread_mutex_unlock(&memcache_mutex);
+			goto out;
+		}
+	}
+
 	err = topology_take_snapshot(ctx);
 	if (err != HSAKMT_STATUS_SUCCESS)
 		goto out;
@@ -2283,6 +2498,42 @@ HSAKMT_STATUS HSAKMTAPI hsaKmtAcquireSystemPropertiesCtx(HsaKFDContext *ctx,
 		    hsakmt_kfd_version_info.KernelInterfaceMajorVersion == 1 &&
 		    hsakmt_kfd_version_info.KernelInterfaceMinorVersion < 20)
 			pr_err_once("WARNING: KFD ABI 1.20+ is recommended for gfx1151. Current KFD ABI is %i.%i. This may result in faults, crashes and other application instability\n", hsakmt_kfd_version_info.KernelInterfaceMajorVersion, hsakmt_kfd_version_info.KernelInterfaceMinorVersion);
+	}
+
+	/* Phase 2: Save to in-memory and shared memory caches */
+	{
+		topo_cache_header_t header;
+		uint32_t num_nodes = topology_ctx->system_props->NumNodes;
+		uint32_t gen;
+
+		if (topology_sysfs_get_generation(&gen) != HSAKMT_STATUS_SUCCESS)
+			goto init_process_apertures_failed;
+
+		header.magic = TOPO_CACHE_MAGIC;
+		header.version = TOPO_CACHE_VERSION;
+		header.kfd_major = hsakmt_kfd_version_info.KernelInterfaceMajorVersion;
+		header.kfd_minor = hsakmt_kfd_version_info.KernelInterfaceMinorVersion;
+		header.gen_id = gen;
+		header.num_nodes = num_nodes;
+		header.platform_oem = topology_ctx->system_props->PlatformOem;
+		header.platform_id = topology_ctx->system_props->PlatformId;
+		header.platform_rev = topology_ctx->system_props->PlatformRev;
+
+		/* Save to in-memory cache */
+		cache_save_to_mem(topology_ctx->system_props, topology_ctx->node_props, num_nodes);
+
+		/* Save to shared memory */
+		cache_save_to_shm(gen);
+	}
+
+	/* Phase 0: If HSA_TOPO_EXPORT env var is set, export topology to JSON for validation */
+	{
+		const char *env_export = getenv("HSA_TOPO_EXPORT");
+		if (env_export && env_export[0] != '\0') {
+			hsaKmtExportTopologyJson(env_export);
+		} else if (env_export && env_export[0] == '\0') {
+			hsaKmtExportTopologyJson("/dev/shm/rocr_topology_export.json");
+		}
 	}
 
 	goto out;
@@ -2690,4 +2941,356 @@ HSAKMT_STATUS HSAKMTAPI hsaKmtGetNodeIoLinkProperties(HSAuint32 NodeId,
 						      HsaIoLinkProperties *IoLinkProperties)
 {
 	return hsaKmtGetNodeIoLinkPropertiesCtx(&hsakmt_primary_kfd_ctx, NodeId, NumIoLinks, IoLinkProperties);
+}
+
+/* ==========================================================================
+ * Phase 0: JSON Topology Export
+ * ==========================================================================
+ * Export the full topology (system props, all nodes, memory banks, caches,
+ * I/O links) to a human-readable JSON file. Used to validate that the
+ * topology cache captures correct data by comparing runs before/after caching.
+ */
+
+static const char* heaptype_name(HSA_HEAPTYPE t) {
+	switch (t) {
+	case HSA_HEAPTYPE_SYSTEM:                return "system";
+	case HSA_HEAPTYPE_FRAME_BUFFER_PUBLIC:   return "frame_buffer_public";
+	case HSA_HEAPTYPE_FRAME_BUFFER_PRIVATE:  return "frame_buffer_private";
+	case HSA_HEAPTYPE_GPU_GDS:               return "gpu_gds";
+	case HSA_HEAPTYPE_GPU_LDS:               return "gpu_lds";
+	case HSA_HEAPTYPE_GPU_SCRATCH:           return "gpu_scratch";
+	case HSA_HEAPTYPE_DEVICE_SVM:            return "device_svm";
+	case HSA_HEAPTYPE_MMIO_REMAP:            return "mmio_remap";
+	default: return "unknown";
+	}
+}
+
+static const char* iolinktype_name(HSA_IOLINKTYPE t) {
+	switch (t) {
+	case HSA_IOLINKTYPE_UNDEFINED:      return "undefined";
+	case HSA_IOLINKTYPE_HYPERTRANSPORT: return "hypertransport";
+	case HSA_IOLINKTYPE_PCIEXPRESS:     return "pciexpress";
+	case HSA_IOLINKTYPE_AMBA:           return "amba";
+	case HSA_IOLINKTYPE_MIPI:           return "mipi";
+	case HSA_IOLINK_TYPE_QPI_1_1:       return "qpi_1_1";
+	case HSA_IOLINK_TYPE_RAPID_IO:      return "rapid_io";
+	case HSA_IOLINK_TYPE_INFINIBAND:    return "infiniband";
+	case HSA_IOLINK_TYPE_XGMI:          return "xgmi";
+	case HSA_IOLINK_TYPE_XGOP:          return "xgop";
+	case HSA_IOLINK_TYPE_GZ:            return "gz";
+	case HSA_IOLINK_TYPE_ETHERNET_RDMA: return "ethernet_rdma";
+	case HSA_IOLINK_TYPE_RDMA_OTHER:    return "rdma_other";
+	case HSA_IOLINK_TYPE_OTHER:         return "other";
+	default: return "unknown";
+	}
+}
+
+static const char* nodetype_name(const HsaNodeProperties *props) {
+	if (props->NumFComputeCores > 0 && props->NumCPUCores == 0)
+		return "gpu";
+	if (props->NumCPUCores > 0 && props->NumFComputeCores == 0)
+		return "cpu";
+	if (props->NumFComputeCores > 0 && props->NumCPUCores > 0)
+		return "apu";
+	if (props->NumNeuralCores > 0)
+		return "aie";
+	return "unknown";
+}
+
+static void json_write_u32(FILE *f, const char *name, uint32_t val) {
+	fprintf(f, "    \"%s\": %u,\n", name, val);
+}
+
+static void json_write_u64(FILE *f, const char *name, uint64_t val) {
+	fprintf(f, "    \"%s\": %lu,\n", name, (unsigned long)val);
+}
+
+static void json_write_int32(FILE *f, const char *name, int32_t val) {
+	fprintf(f, "    \"%s\": %d,\n", name, val);
+}
+
+static void json_write_u16(FILE *f, const char *name, uint16_t val) {
+	fprintf(f, "    \"%s\": %u,\n", name, val);
+}
+
+static void json_write_u8(FILE *f, const char *name, uint8_t val) {
+	fprintf(f, "    \"%s\": %u,\n", name, val);
+}
+
+static void json_write_string(FILE *f, const char *name, const char *val) {
+	fprintf(f, "    \"%s\": \"%s\",\n", name, val);
+}
+
+static void json_write_utf16_name(FILE *f, const char *name, const HSAuint16 *utf16) {
+	char ascii[64] = "";
+	for (int i = 0; i < 63 && utf16[i] != 0; i++)
+		ascii[i] = (char)(utf16[i] & 0xFF);
+	ascii[63] = 0;
+	json_write_string(f, name, ascii);
+}
+
+static void json_write_amd_name(FILE *f, const char *name, const HSAuint8 *ascii) {
+	json_write_string(f, name, (const char *)ascii);
+}
+
+static void json_write_engine_id(FILE *f, const char *name, HSA_ENGINE_ID eng) {
+	fprintf(f, "    \"%s\": { \"uCode\": %u, \"major\": %u, \"minor\": %u, \"stepping\": %u, \"raw\": %u },\n",
+		name, eng.ui32.uCode, eng.ui32.Major, eng.ui32.Minor, eng.ui32.Stepping, eng.Value);
+}
+
+static void json_write_engine_version(FILE *f, const char *name, HSA_ENGINE_VERSION eng) {
+	fprintf(f, "    \"%s\": { \"uCodeSDMA\": %u, \"uCodeRes\": %u, \"raw\": %u },\n",
+		name, eng.uCodeSDMA, eng.uCodeRes, eng.Value);
+}
+
+static void json_write_capability(FILE *f, HSA_CAPABILITY cap, HSA_CAPABILITY2 cap2) {
+	fprintf(f, "    \"capability\": {\n"
+		"      \"raw\": %u,\n"
+		"      \"hot_pluggable\": %d,\n"
+		"      \"hsa_mmu_present\": %d,\n"
+		"      \"shared_with_graphics\": %d,\n"
+		"      \"queue_size_power_of_two\": %d,\n"
+		"      \"queue_size_32bit\": %d,\n"
+		"      \"queue_idle_event\": %d,\n"
+		"      \"va_limit\": %d\n"
+		"    },\n"
+		"    \"capability2\": {\n"
+		"      \"raw\": %u,\n"
+		"      \"per_sdma_queue_reset_supported\": %d,\n"
+		"      \"aql_emulation_pm4\": %d\n"
+		"    },\n",
+		cap.Value,
+		cap.ui32.HotPluggable, cap.ui32.HSAMMUPresent, cap.ui32.SharedWithGraphics,
+		cap.ui32.QueueSizePowerOfTwo, cap.ui32.QueueSize32bit, cap.ui32.QueueIdleEvent,
+		cap.ui32.VALimit,
+		cap2.Value,
+		cap2.ui32.PerSDMAQueueResetSupported, cap2.ui32.AqlEmulationPm4_);
+}
+
+static void json_write_memory_properties(FILE *f, const HsaMemoryProperties *mem, int count) {
+	fprintf(f, "    \"memory_banks\": [\n");
+	for (int i = 0; i < count; i++) {
+		fprintf(f, "      {\n"
+			"        \"heap_type\": \"%s\",\n"
+			"        \"size_bytes\": %lu,\n"
+			"        \"flags\": { \"raw\": %u, \"hot_pluggable\": %d, \"non_volatile\": %d },\n"
+			"        \"width\": %u,\n"
+			"        \"memory_clock_max\": %u,\n"
+			"        \"virtual_base_address\": %lu\n"
+			"      }%s\n",
+			heaptype_name(mem[i].HeapType),
+			(unsigned long)mem[i].SizeInBytes,
+			mem[i].Flags.MemoryProperty,
+			mem[i].Flags.ui32.HotPluggable,
+			mem[i].Flags.ui32.NonVolatile,
+			mem[i].Width,
+			mem[i].MemoryClockMax,
+			(unsigned long)mem[i].VirtualBaseAddress,
+			i < count - 1 ? "," : "");
+	}
+	fprintf(f, "    ],\n");
+}
+
+static void json_write_cache_properties(FILE *f, const HsaCacheProperties *cache, int count) {
+	fprintf(f, "    \"caches\": [\n");
+	for (int i = 0; i < count; i++) {
+		fprintf(f, "      {\n"
+			"        \"processor_id_low\": %u,\n"
+			"        \"level\": %u,\n"
+			"        \"size\": %u,\n"
+			"        \"cache_line_size\": %u,\n"
+			"        \"cache_lines_per_tag\": %u,\n"
+			"        \"associativity\": %u,\n"
+			"        \"latency\": %u,\n"
+			"        \"type\": { \"raw\": %u, \"data\": %d, \"instruction\": %d, \"cpu\": %d, \"hsacu\": %d }\n"
+			"      }%s\n",
+			cache[i].ProcessorIdLow,
+			cache[i].CacheLevel,
+			cache[i].CacheSize,
+			cache[i].CacheLineSize,
+			cache[i].CacheLinesPerTag,
+			cache[i].CacheAssociativity,
+			cache[i].CacheLatency,
+			cache[i].CacheType.Value,
+			cache[i].CacheType.ui32.Data,
+			cache[i].CacheType.ui32.Instruction,
+			cache[i].CacheType.ui32.CPU,
+			cache[i].CacheType.ui32.HSACU,
+			i < count - 1 ? "," : "");
+	}
+	fprintf(f, "    ],\n");
+}
+
+static void json_write_iolink_properties(FILE *f, const HsaIoLinkProperties *iolinks, int count) {
+	fprintf(f, "    \"iolinks\": [\n");
+	for (int i = 0; i < count; i++) {
+		fprintf(f, "      {\n"
+			"        \"type\": \"%s\",\n"
+			"        \"version\": \"%u.%u\",\n"
+			"        \"node_from\": %u,\n"
+			"        \"node_to\": %u,\n"
+			"        \"weight\": %u,\n"
+			"        \"minimum_latency\": %u,\n"
+			"        \"maximum_latency\": %u,\n"
+			"        \"minimum_bandwidth\": %u,\n"
+			"        \"maximum_bandwidth\": %u,\n"
+			"        \"recommended_transfer_size\": %u,\n"
+			"        \"rec_sdma_eng_id_mask\": %u,\n"
+			"        \"flags\": { \"raw\": %u, \"override\": %d, \"non_coherent\": %d, \"no_atomics32\": %d, \"no_atomics64\": %d, \"no_p2p_dma\": %d }\n"
+			"      }%s\n",
+			iolinktype_name(iolinks[i].IoLinkType),
+			iolinks[i].VersionMajor, iolinks[i].VersionMinor,
+			iolinks[i].NodeFrom, iolinks[i].NodeTo,
+			iolinks[i].Weight,
+			iolinks[i].MinimumLatency, iolinks[i].MaximumLatency,
+			iolinks[i].MinimumBandwidth, iolinks[i].MaximumBandwidth,
+			iolinks[i].RecTransferSize, iolinks[i].RecSdmaEngIdMask,
+			iolinks[i].Flags.LinkProperty,
+			iolinks[i].Flags.ui32.Override,
+			iolinks[i].Flags.ui32.NonCoherent,
+			iolinks[i].Flags.ui32.NoAtomics32bit,
+			iolinks[i].Flags.ui32.NoAtomics64bit,
+			iolinks[i].Flags.ui32.NoPeerToPeerDMA,
+			i < count - 1 ? "," : "");
+	}
+	fprintf(f, "    ]\n");
+}
+
+HSAKMT_STATUS HSAKMTAPI hsaKmtExportTopologyJson(const char *filename) {
+	HsaSystemProperties sys_props;
+	HsaNodeProperties node_props;
+	HsaMemoryProperties *mem_props = NULL;
+	HsaCacheProperties *cache_props = NULL;
+	HsaIoLinkProperties *iolink_props = NULL;
+	FILE *f;
+	uint32_t node;
+	HSAKMT_STATUS ret;
+	HsaVersionInfo kfd_version;
+
+	if (!filename)
+		return HSAKMT_STATUS_INVALID_PARAMETER;
+
+	f = fopen(filename, "w");
+	if (!f) {
+		pr_err("Failed to open %s for topology export: %s\n", filename, strerror(errno));
+		return HSAKMT_STATUS_ERROR;
+	}
+
+	hsaKmtGetVersion(&kfd_version);
+
+	ret = hsaKmtAcquireSystemProperties(&sys_props);
+	if (ret != HSAKMT_STATUS_SUCCESS) {
+		pr_err("Failed to get system properties for topology export\n");
+		fclose(f);
+		return ret;
+	}
+
+	fprintf(f, "{\n");
+	fprintf(f, "  \"kfd_version\": { \"major\": %d, \"minor\": %d },\n",
+		kfd_version.KernelInterfaceMajorVersion,
+		kfd_version.KernelInterfaceMinorVersion);
+	fprintf(f, "  \"num_nodes\": %u,\n", sys_props.NumNodes);
+	fprintf(f, "  \"system\": {\n");
+	json_write_u32(f, "platform_oem", sys_props.PlatformOem);
+	json_write_u32(f, "platform_id", sys_props.PlatformId);
+	json_write_u32(f, "platform_rev", sys_props.PlatformRev);
+	fprintf(f, "  },\n");
+	fprintf(f, "  \"nodes\": [\n");
+
+	for (node = 0; node < sys_props.NumNodes; node++) {
+		uint32_t num_mem, num_cache, num_iolink;
+
+		ret = hsaKmtGetNodeProperties(node, &node_props);
+		if (ret != HSAKMT_STATUS_SUCCESS)
+			continue;
+
+		num_mem = node_props.NumMemoryBanks;
+		num_cache = node_props.NumCaches;
+		num_iolink = node_props.NumIOLinks;
+
+		if (num_mem > 0) {
+			mem_props = (HsaMemoryProperties *)malloc(num_mem * sizeof(HsaMemoryProperties));
+			if (!mem_props) { free(mem_props); free(cache_props); free(iolink_props); continue; }
+			hsaKmtGetNodeMemoryProperties(node, num_mem, mem_props);
+		}
+
+		if (num_cache > 0) {
+			cache_props = (HsaCacheProperties *)malloc(num_cache * sizeof(HsaCacheProperties));
+			if (!cache_props) { free(mem_props); free(cache_props); free(iolink_props); continue; }
+			hsaKmtGetNodeCacheProperties(node, HSA_PROCESSORID_ALL, num_cache, cache_props);
+		}
+
+		if (num_iolink > 0) {
+			iolink_props = (HsaIoLinkProperties *)malloc(num_iolink * sizeof(HsaIoLinkProperties));
+			if (!iolink_props) { free(mem_props); free(cache_props); free(iolink_props); continue; }
+			hsaKmtGetNodeIoLinkProperties(node, num_iolink, iolink_props);
+		}
+
+		fprintf(f, "    {\n");
+		json_write_u32(f, "node_id", node);
+		json_write_string(f, "node_type", nodetype_name(&node_props));
+		json_write_u32(f, "num_cpu_cores", node_props.NumCPUCores);
+		json_write_u32(f, "num_fcompute_cores", node_props.NumFComputeCores);
+		json_write_u32(f, "num_neural_cores", node_props.NumNeuralCores);
+		json_write_u32(f, "num_memory_banks", node_props.NumMemoryBanks);
+		json_write_u32(f, "num_caches", node_props.NumCaches);
+		json_write_u32(f, "num_iolinks", node_props.NumIOLinks);
+		json_write_u32(f, "ccompute_id_lo", node_props.CComputeIdLo);
+		json_write_u32(f, "fcompute_id_lo", node_props.FComputeIdLo);
+		json_write_u32(f, "max_waves_per_simd", node_props.MaxWavesPerSIMD);
+		json_write_u32(f, "lds_size_kb", node_props.LDSSizeInKB);
+		json_write_u32(f, "gds_size_kb", node_props.GDSSizeInKB);
+		json_write_u32(f, "wave_front_size", node_props.WaveFrontSize);
+		json_write_u32(f, "num_shader_banks", node_props.NumShaderBanks);
+		json_write_u32(f, "num_arrays", node_props.NumArrays);
+		json_write_u32(f, "num_cu_per_array", node_props.NumCUPerArray);
+		json_write_u32(f, "num_simd_per_cu", node_props.NumSIMDPerCU);
+		json_write_u32(f, "max_slots_scratch_cu", node_props.MaxSlotsScratchCU);
+		json_write_u32(f, "max_engine_clock_mhz_fcompute", node_props.MaxEngineClockMhzFCompute);
+		json_write_u32(f, "max_engine_clock_mhz_ccompute", node_props.MaxEngineClockMhzCCompute);
+		json_write_u32(f, "num_sdma_engines", node_props.NumSdmaEngines);
+		json_write_u32(f, "num_sdma_xgmi_engines", node_props.NumSdmaXgmiEngines);
+		json_write_u8(f, "num_sdma_queues_per_engine", node_props.NumSdmaQueuesPerEngine);
+		json_write_u8(f, "num_cp_queues", node_props.NumCpQueues);
+		json_write_u8(f, "num_gws", node_props.NumGws);
+		json_write_u8(f, "integrated", node_props.Integrated);
+		json_write_u32(f, "num_xcc", node_props.NumXcc);
+		json_write_u32(f, "kfd_gpu_id", node_props.KFDGpuID);
+		json_write_u32(f, "family_id", node_props.FamilyID);
+		json_write_u32(f, "cwsr_size", node_props.CwsrSize);
+		json_write_u32(f, "ctl_stack_size", node_props.CtlStackSize);
+		json_write_u32(f, "vgpr_size_per_cu", node_props.VGPRSizePerCU);
+		json_write_u32(f, "sgpr_size_per_cu", node_props.SGPRSizePerCU);
+		json_write_u16(f, "vendor_id", node_props.VendorId);
+		json_write_u16(f, "device_id", node_props.DeviceId);
+		json_write_u32(f, "location_id", node_props.LocationId);
+		json_write_u32(f, "domain", node_props.Domain);
+		json_write_int32(f, "drm_render_minor", node_props.DrmRenderMinor);
+		json_write_u64(f, "local_mem_size", node_props.LocalMemSize);
+		json_write_u64(f, "hive_id", node_props.HiveID);
+		json_write_u64(f, "unique_id", node_props.UniqueID);
+		json_write_u64(f, "wall_clock_khz", node_props.WallClockKHz);
+		json_write_utf16_name(f, "marketing_name", node_props.MarketingName);
+		json_write_amd_name(f, "amd_name", node_props.AMDName);
+		json_write_engine_id(f, "engine_id", node_props.EngineId);
+		json_write_engine_id(f, "override_engine_id", node_props.OverrideEngineId);
+		json_write_engine_version(f, "u_code_engine_versions", node_props.uCodeEngineVersions);
+		json_write_capability(f, node_props.Capability, node_props.Capability2);
+		json_write_memory_properties(f, mem_props, num_mem);
+		json_write_cache_properties(f, cache_props, num_cache);
+		json_write_iolink_properties(f, iolink_props, num_iolink);
+		fprintf(f, "    }%s\n", node < sys_props.NumNodes - 1 ? "," : "");
+
+		free(mem_props); mem_props = NULL;
+		free(cache_props); cache_props = NULL;
+		free(iolink_props); iolink_props = NULL;
+	}
+
+	fprintf(f, "  ]\n");
+	fprintf(f, "}\n");
+
+	hsaKmtReleaseSystemProperties();
+	fclose(f);
+
+	return HSAKMT_STATUS_SUCCESS;
 }

@@ -1039,6 +1039,11 @@ class Runtime {
                        unsigned int numNodes, HSAuint32 *nodes,
                        void **importAddress, HSAuint64 *importSize,
                        bool isdmabufSysmem, uint32_t shared_handle);
+
+  // Phase 1D: Deferred topology state and methods
+  bool topology_initialized_;
+  std::mutex topology_init_mutex_;
+  hsa_status_t LoadDeferredTopology();
 };
 
 }  // namespace core

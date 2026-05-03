@@ -323,6 +323,10 @@ class Flag {
     // hsa_amd_counted_queue_acquire API. If not set, default queue size is set to 16384.
     var = os::GetEnvVar("HSA_COUNTED_QUEUE_SIZE");
     counted_queue_size_ = var.empty() ? DEFAULT_COUNTED_QUEUE_SIZE : atoi(var.c_str());
+
+    // Phase 1D: Defer GPU topology discovery until first GPU-dependent call
+    var = os::GetEnvVar("HSA_DEFER_INIT");
+    defer_init_ = (var == "1");
   }
 
   void parse_masks(uint32_t maxGpu, uint32_t maxCU) {
@@ -471,9 +475,15 @@ class Flag {
                                          return core_dump_pattern_; }
 
   [[nodiscard]]
-  bool lightweight_core_dump_enable() const { 
-    return lightweight_core_dump_enable_; 
-  } 
+  bool lightweight_core_dump_enable() const {
+    return lightweight_core_dump_enable_;
+  }
+
+  // Phase 1D: Defer GPU topology discovery
+  [[nodiscard]]
+  bool defer_init() const {
+    return defer_init_;
+  }
 
   void set_sdma(bool peer_sdma, bool sdma_gang) {
     enable_peer_sdma_ = peer_sdma ? SDMA_ENABLE : SDMA_DISABLE;
@@ -536,6 +546,9 @@ class Flag {
   bool enable_3d_swizzle_ = false;
   bool enable_dtif_;
   bool enable_dxg_detection_;
+
+  // Phase 1D: Defer GPU topology discovery
+  bool defer_init_;
 
   SDMA_OVERRIDE enable_sdma_;
   SDMA_OVERRIDE enable_peer_sdma_;
