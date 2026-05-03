@@ -337,6 +337,9 @@ build_sample_for_devices("ipc" FALSE)
 # Async Mem. Copy
 build_sample_for_devices("async_mem_copy" FALSE)
 
+# Startup time benchmark
+build_sample_for_devices("startup_benchmark" FALSE)
+
 add_custom_target(sample_kernels DEPENDS ${HSACO_TARG_LIST})
 install(TARGETS ${SAMPLE_EXE}
         ARCHIVE DESTINATION ${PROJECT_BINARY_DIR}/lib
