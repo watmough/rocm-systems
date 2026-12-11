@@ -47,6 +47,7 @@
 #include "core/util/os.h"
 #include <chrono>
 #include <time.h>
+#include <atomic>
 #include <type_traits>
 
 namespace rocr {
@@ -137,7 +138,7 @@ class fast_clock {
   static const bool is_steady = true;
 
   static __forceinline time_point now() {
-    return time_point(duration(raw_now() * period_ps));
+    return time_point(duration(raw_now() * tick_period_ps()));
   }
 
   // These two extra APIs and types let us use clocks without conversion to the
@@ -147,7 +148,10 @@ class fast_clock {
 
 #if defined(__x86_64__) || defined(_M_X64)
   static __forceinline raw_rep raw_now() { return __rdtsc(); }
-  static __forceinline raw_frequency raw_freq() { return freq; }
+  static __forceinline raw_frequency raw_freq() {
+    tick_period_ps();
+    return freq;
+  }
 #else
   static __forceinline raw_rep raw_now() {
     struct timespec ts;
@@ -158,8 +162,17 @@ class fast_clock {
 #endif
 
  private:
-  static double period_ps;
+  // Picoseconds per raw tick. Zero until the first use calibrates the clock:
+  // loading the library only records an anchor reading, so that processes pay
+  // no calibration delay at load time (see calibrate()).
+  static std::atomic<double> period_ps;
   static raw_frequency freq;
+
+  static __forceinline double tick_period_ps() {
+    const double p = period_ps.load(std::memory_order_relaxed);
+    return (p != 0.0) ? p : calibrate();
+  }
+  static double calibrate();
 
   class init {
    public:
