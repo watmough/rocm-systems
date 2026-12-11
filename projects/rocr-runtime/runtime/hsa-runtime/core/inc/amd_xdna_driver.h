@@ -44,6 +44,7 @@
 #define HSA_RUNTIME_CORE_INC_AMD_XDNA_DRIVER_H_
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,17 @@ public:
   /// @brief Returns whether this device has a dev heap. KMQ (aie2/aie2p) devices do; UMQ (AIE4)
   /// devices do not, since the kernel driver rejects AMDXDNA_BO_DEV_HEAP creation for them.
   bool HasDevHeap() const { return has_dev_heap_; }
+
+  /// @brief Queries the AIE array geometry from the device.
+  ///
+  /// Unlike the node properties read from sysfs, this resumes a suspended device, so it is kept
+  /// out of topology discovery and called when an AIE agent first needs the values.
+  ///
+  /// @param[in] device_id PCI device ID of the node
+  /// @param[out] num_arrays number of array columns a hardware context can be given
+  /// @param[out] num_cus_per_array number of core tiles in each column
+  hsa_status_t GetAieGeometry(uint16_t device_id, uint32_t* num_arrays,
+                              uint32_t* num_cus_per_array) const;
 
   /// @brief Matches aie4_host_queue.h's CTX_MAX_CMDS: the fixed slot count CERT validates
   /// write_index/read_index against (get_read_index()/valid_queue_index() in the kernel driver),
@@ -265,25 +277,42 @@ public:
   }
 
  private:
+  /// @brief Whether the device behind this driver is one this runtime supports, judged from
+  /// sysfs alone so that discovery does not resume a suspended device.
+  bool IsSupportedDevice() const;
+
   /// @brief Queries the driver version and updates internal state.
   hsa_status_t QueryDriverVersion();
 
-  /// @brief Allocate device accessible heap (dev heap) space.
-  hsa_status_t InitDeviceHeap();
+  /// @brief Creates the dev heap if this device has one and it does not exist yet.
+  ///
+  /// The heap is a 64 MB BO that only AIE work needs, so it is created the first time a BO_DEV
+  /// allocation or a kernel mode queue asks for it rather than in every process that
+  /// initializes the runtime.
+  hsa_status_t EnsureDeviceHeap() const;
+
+  /// @brief Allocate device accessible heap (dev heap) space. Call through EnsureDeviceHeap().
+  hsa_status_t InitDeviceHeap() const;
 
   /// @brief Free device accessible heap (dev heap) space.
-  hsa_status_t FreeDeviceHeap();
+  hsa_status_t FreeDeviceHeap() const;
+
+  /// @brief Guards creation of the dev heap.
+  mutable std::mutex dev_heap_lock_;
+
+  /// @brief Whether EnsureDeviceHeap() has completed.
+  mutable bool dev_heap_ready_ = false;
 
   /// @brief Device heap BO.
   ///
   /// Its mapping is @ref dev_heap_vaddr, which BO_DEV allocations carve their VA out of.
-  uint32_t dev_heap_bo = 0;
+  mutable uint32_t dev_heap_bo = 0;
 
   /// @brief The aligned device heap mapping, of size @ref dev_heap_size and alignment
-  /// @ref dev_heap_alignment.
-  void* dev_heap_vaddr = nullptr;
+  /// @ref dev_heap_alignment. Null until EnsureDeviceHeap() has run.
+  mutable void* dev_heap_vaddr = nullptr;
 
-  /// @brief Whether this device has a dev heap. Set by InitDeviceHeap(); see @ref HasDevHeap.
+  /// @brief Whether this device has a dev heap. Set by Init(); see @ref HasDevHeap.
   bool has_dev_heap_ = false;
 
   /// @brief Device heap size in bytes.

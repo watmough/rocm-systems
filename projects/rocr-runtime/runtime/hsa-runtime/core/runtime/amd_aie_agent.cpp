@@ -86,6 +86,22 @@ AieAgent::~AieAgent() {
   regions_.clear();
 }
 
+void AieAgent::EnsureGeometry() const {
+  std::call_once(geometry_once_, [this]() {
+    uint32_t num_arrays = 0;
+    uint32_t num_cus_per_array = 0;
+    const auto& xdna_driver = static_cast<const XdnaDriver&>(driver());
+    if (xdna_driver.GetAieGeometry(node_props_.DeviceId, &num_arrays, &num_cus_per_array) !=
+        HSA_STATUS_SUCCESS) {
+      assert(false && "Failed to query the AIE array geometry.");
+      return;
+    }
+    node_props_.NumArrays = num_arrays;
+    node_props_.NumCUPerArray = num_cus_per_array;
+    node_props_.NumNeuralCores = num_arrays * num_cus_per_array;
+  });
+}
+
 hsa_status_t AieAgent::VisitRegion(bool include_peer,
                                    hsa_status_t (*callback)(hsa_region_t region,
                                                             void *data),

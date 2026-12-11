@@ -45,6 +45,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string_view>
 
 #include "core/inc/agent.h"
@@ -107,10 +108,16 @@ public:
  std::string_view arch_name() const { return arch_name_; }
 
  /// @brief Number of array columns a hardware context on this agent can be given.
- uint32_t num_cols() const { return node_props_.NumArrays; }
+ uint32_t num_cols() const {
+   EnsureGeometry();
+   return node_props_.NumArrays;
+ }
 
  /// @brief Number of core tiles in each column.
- uint32_t num_core_rows() const { return node_props_.NumCUPerArray; }
+ uint32_t num_core_rows() const {
+   EnsureGeometry();
+   return node_props_.NumCUPerArray;
+ }
 
  /// @brief Epoch incremented when a code object with PdiInsts PDIs is destroyed.
  /// Queues clear their PDI caches when this changes, because freed BO handles may be reused.
@@ -120,6 +127,11 @@ public:
  void ReleasePdis() { pdi_release_epoch_.fetch_add(1, std::memory_order_seq_cst); }
 
 private:
+  /// @brief Fetches the array geometry from the driver the first time it is needed.
+  ///
+  /// The query resumes a suspended device, so it is not made while the topology is built.
+  void EnsureGeometry() const;
+
   /// @brief Query the driver to get the region list owned by this agent.
   void InitRegionList();
 
@@ -140,7 +152,10 @@ private:
   uint32_t max_aql_size_ = 0x40;
   const uint32_t max_queues_ = 1;
 
-  const HsaNodeProperties node_props_;
+  /// @brief Node properties. NumArrays, NumCUPerArray and NumNeuralCores are zero until
+  /// EnsureGeometry() has run.
+  mutable HsaNodeProperties node_props_;
+  mutable std::once_flag geometry_once_;
   /// @brief node_props_.AMDName for use as the agent's hsaco arch name.
   std::string_view arch_name_;
   /// @brief Number of code objects destroyed on this agent.
