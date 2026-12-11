@@ -37,6 +37,14 @@ extern void PalDeviceUnload();
 #include "blowfish/oclcrypt.hpp"
 #endif
 
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <link.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
 #include <vector>
 #include <string>
 #include <cstring>
@@ -855,6 +863,187 @@ Device::BlitProgram::~BlitProgram() {
   }
 }
 
+// On-disk cache of the built blit program.
+//
+// The blit kernels are compiled from OpenCL C source the first time a queue is created. Their
+// source and options are fixed for a given runtime, compiler and device, so the resulting code
+// object is the same in every process. Compiling it costs several milliseconds when Comgr's own
+// cache hits and far more when it does not; creating the program from a saved code object, the
+// way a precompiled HIP module is loaded, avoids the compiler entirely.
+namespace {
+
+constexpr char kBlitCacheMagic[8] = {'R', 'O', 'C', 'B', 'L', 'I', 'T', '1'};
+
+struct BlitCacheHeader {
+  char magic[8];
+  uint64_t key_check;     //!< Second, independent hash of the key material
+  uint64_t payload_size;  //!< Size of the code object that follows
+  uint64_t payload_hash;  //!< Hash of the code object, to catch truncated or damaged files
+};
+
+uint64_t Fnv1a64(const void* data, size_t size, uint64_t hash) {
+  const auto* bytes = static_cast<const unsigned char*>(data);
+  for (size_t i = 0; i < size; ++i) {
+    hash = (hash ^ bytes[i]) * 0x100000001b3ull;
+  }
+  return hash;
+}
+
+#if defined(__linux__)
+//! Appends the path, size and modification time of a loaded library to the key, so that
+//! installing a different runtime or compiler build invalidates the cache.
+void AppendFileIdentity(const char* path, std::string* key) {
+  struct stat st;
+  if (path == nullptr || ::stat(path, &st) != 0) {
+    return;
+  }
+  *key += path;
+  *key += ':';
+  *key += std::to_string(static_cast<unsigned long long>(st.st_size));
+  *key += ':';
+  *key += std::to_string(static_cast<long long>(st.st_mtim.tv_sec));
+  *key += '.';
+  *key += std::to_string(static_cast<long long>(st.st_mtim.tv_nsec));
+  *key += '\n';
+}
+
+int AppendComgrIdentity(struct dl_phdr_info* info, size_t, void* data) {
+  if (info->dlpi_name != nullptr && strstr(info->dlpi_name, "amd_comgr") != nullptr) {
+    AppendFileIdentity(info->dlpi_name, static_cast<std::string*>(data));
+  }
+  return 0;
+}
+
+//! The directory holding the cache, created if needed. Empty if there is none to use.
+std::string BlitCacheDir() {
+  std::string dir = amd::Os::getEnvironment("XDG_CACHE_HOME");
+  if (dir.empty()) {
+    const std::string home = amd::Os::getEnvironment("HOME");
+    if (home.empty()) {
+      return std::string();
+    }
+    dir = home + "/.cache";
+  }
+  ::mkdir(dir.c_str(), 0700);
+  dir += "/rocclr";
+  ::mkdir(dir.c_str(), 0700);
+
+  // Only trust a directory that is ours and that nobody else can write to: a code object read
+  // from it is run on the device.
+  struct stat st;
+  if (::lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid() ||
+      (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+    return std::string();
+  }
+  return dir;
+}
+
+//! Reads a cache entry. Returns false unless the file is intact and was made from the same key.
+bool ReadBlitCache(const std::string& file, uint64_t key_check, std::vector<char>* image) {
+  const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    return false;
+  }
+  bool ok = false;
+  struct stat st;
+  BlitCacheHeader header;
+  if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == ::geteuid() &&
+      (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 &&
+      static_cast<size_t>(st.st_size) > sizeof(header) &&
+      ::read(fd, &header, sizeof(header)) == static_cast<ssize_t>(sizeof(header)) &&
+      memcmp(header.magic, kBlitCacheMagic, sizeof(kBlitCacheMagic)) == 0 &&
+      header.key_check == key_check &&
+      header.payload_size == static_cast<size_t>(st.st_size) - sizeof(header)) {
+    image->resize(header.payload_size);
+    size_t done = 0;
+    while (done < image->size()) {
+      const ssize_t n = ::read(fd, image->data() + done, image->size() - done);
+      if (n <= 0) break;
+      done += static_cast<size_t>(n);
+    }
+    ok = (done == image->size()) &&
+         (Fnv1a64(image->data(), image->size(), 0xcbf29ce484222325ull) == header.payload_hash);
+  }
+  ::close(fd);
+  return ok;
+}
+
+//! Writes a cache entry under a temporary name and renames it into place, so that a reader in
+//! another process never sees a partial file.
+void WriteBlitCache(const std::string& file, uint64_t key_check, const void* image, size_t size) {
+  const std::string temp = file + ".tmp." + std::to_string(amd::Os::getProcessId()) + "." +
+                           std::to_string(amd::Os::timeNanos());
+  const int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) {
+    return;
+  }
+  BlitCacheHeader header;
+  memcpy(header.magic, kBlitCacheMagic, sizeof(kBlitCacheMagic));
+  header.key_check = key_check;
+  header.payload_size = size;
+  header.payload_hash = Fnv1a64(image, size, 0xcbf29ce484222325ull);
+
+  bool ok = ::write(fd, &header, sizeof(header)) == static_cast<ssize_t>(sizeof(header));
+  size_t done = 0;
+  while (ok && done < size) {
+    const ssize_t n = ::write(fd, static_cast<const char*>(image) + done, size - done);
+    if (n <= 0) {
+      ok = false;
+      break;
+    }
+    done += static_cast<size_t>(n);
+  }
+  ok = (::close(fd) == 0) && ok;
+  if (!ok || ::rename(temp.c_str(), file.c_str()) != 0) {
+    ::unlink(temp.c_str());
+  }
+}
+#endif  // defined(__linux__)
+
+//! Names the cache entry for this source, these options and this device. Returns an empty string
+//! if the cache is not to be used.
+std::string BlitCacheFile(const amd::Device& device, const std::string& kernels,
+                          const std::string& options, uint64_t* key_check) {
+#if defined(__linux__)
+  // A dump of the blit kernels comes from compiling them.
+  if (!ROC_BLIT_PROGRAM_CACHE || GPU_DUMP_BLIT_KERNELS) {
+    return std::string();
+  }
+  const std::string dir = BlitCacheDir();
+  if (dir.empty()) {
+    return std::string();
+  }
+
+  // Everything the code object depends on: this runtime, the compiler with the device libraries
+  // it links in, the target, the options and the source.
+  std::string key = "rocclr blit program\n" AMD_PLATFORM_INFO "\n";
+  Dl_info self;
+  if (::dladdr(reinterpret_cast<const void*>(&Fnv1a64), &self) != 0) {
+    AppendFileIdentity(self.dli_fname, &key);
+  }
+  ::dl_iterate_phdr(AppendComgrIdentity, &key);
+  size_t comgr_major = 0, comgr_minor = 0;
+  amd::Comgr::get_version(&comgr_major, &comgr_minor);
+  key += std::to_string(comgr_major) + "." + std::to_string(comgr_minor) + "\n";
+  key += device.isa().isaName();
+  key += '\n';
+  key += options;
+  key += '\n';
+  key += kernels;
+
+  const uint64_t name_hash = Fnv1a64(key.data(), key.size(), 0xcbf29ce484222325ull);
+  *key_check = Fnv1a64(key.data(), key.size(), 0x84222325cbf29ce4ull);
+  char name[32];
+  snprintf(name, sizeof(name), "blit-%016llx", static_cast<unsigned long long>(name_hash));
+  return dir + "/" + name;
+#else
+  return std::string();
+#endif
+}
+
+}  // namespace
+
+// ================================================================================================
 bool Device::BlitProgram::create(amd::Device* device, const std::string& extraKernels,
                                  const std::string& extraOptions) {
   std::vector<amd::Device*> devices{device};
@@ -870,15 +1059,7 @@ bool Device::BlitProgram::create(amd::Device* device, const std::string& extraKe
     kernels += extraKernels;
   }
 
-  // Create a program with all blit kernels
-  program_ = new Program(*context_, kernels.c_str(), Program::OpenCL_C);
-  if (program_ == nullptr) {
-    ClPrint(amd::LOG_DETAIL_DEBUG, amd::LOG_KERN,
-             "Program creation for Kernel: %s failed", kernels.c_str());
-    return false;
-  }
-
-  // Build all kernels
+  // Options for building all kernels
   std::string opt = "-cl-internal-kernel ";
   if (!extraOptions.empty()) {
     opt += extraOptions;
@@ -892,6 +1073,41 @@ bool Device::BlitProgram::create(amd::Device* device, const std::string& extraKe
 #if DEVICE_ADDRESS_SANITIZER
   opt += " -fsanitize=address ";
 #endif
+
+  // Start from the code object an earlier process built, if there is one.
+  uint64_t cache_key_check = 0;
+  const std::string cache_file = BlitCacheFile(*device, kernels, opt, &cache_key_check);
+#if defined(__linux__)
+  if (!cache_file.empty()) {
+    std::vector<char> image;
+    if (ReadBlitCache(cache_file, cache_key_check, &image)) {
+      program_ = new Program(*context_, Program::Binary);
+      if ((program_ != nullptr) &&
+          (program_->addDeviceProgram(*device, image.data(), image.size()) == CL_SUCCESS) &&
+          (program_->build(devices, opt.c_str(), nullptr, nullptr, false) == CL_SUCCESS) &&
+          program_->load()) {
+        return true;
+      }
+      // The entry could not be used. Drop it and build from source.
+      ClPrint(amd::LOG_INFO, amd::LOG_KERN, "Ignoring unusable blit program cache entry %s",
+              cache_file.c_str());
+      if (program_ != nullptr) {
+        program_->release();
+        program_ = nullptr;
+      }
+      ::unlink(cache_file.c_str());
+    }
+  }
+#endif
+
+  // Create a program with all blit kernels
+  program_ = new Program(*context_, kernels.c_str(), Program::OpenCL_C);
+  if (program_ == nullptr) {
+    ClPrint(amd::LOG_DETAIL_DEBUG, amd::LOG_KERN,
+             "Program creation for Kernel: %s failed", kernels.c_str());
+    return false;
+  }
+
   if ((retval = program_->build(devices, opt.c_str(), nullptr, nullptr, GPU_DUMP_BLIT_KERNELS)) !=
       CL_SUCCESS) {
     ClPrint(amd::LOG_DETAIL_DEBUG, amd::LOG_KERN,
@@ -903,6 +1119,18 @@ bool Device::BlitProgram::create(amd::Device* device, const std::string& extraKe
              "Could not load the kernels: %s", kernels.c_str());
     return false;
   }
+
+#if defined(__linux__)
+  if (!cache_file.empty()) {
+    const device::Program* dev_program = program_->getDeviceProgram(*device);
+    if (dev_program != nullptr) {
+      const device::Program::binary_t binary = dev_program->binary();
+      if ((binary.first != nullptr) && (binary.second != 0)) {
+        WriteBlitCache(cache_file, cache_key_check, binary.first, binary.second);
+      }
+    }
+  }
+#endif
 
   return true;
 }
