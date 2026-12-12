@@ -1322,7 +1322,11 @@ hsa_status_t XdnaDriver::Init() {
 }
 
 hsa_status_t XdnaDriver::ShutDown() {
-  const hsa_status_t heap_err = FreeDeviceHeap();
+  hsa_status_t heap_err;
+  {
+    std::lock_guard<std::mutex> guard(dev_heap_lock_);
+    heap_err = FreeDeviceHeap();
+  }
   const hsa_status_t close_err = Close();
   return (heap_err != HSA_STATUS_SUCCESS) ? heap_err : close_err;
 }
@@ -1346,6 +1350,24 @@ static hsa_status_t ReadDeviceId(const std::string& sysfs_device_path, uint16_t*
   // Device ID is in hex, with a "0x" prefix.
   std::ifstream is(device_id_file);
   if (!is.good() || !(is >> std::hex >> *device_id)) {
+    return HSA_STATUS_ERROR;
+  }
+  return HSA_STATUS_SUCCESS;
+}
+
+/// @brief PCI vendor ID of AMD, the vendor of every device this driver supports.
+static constexpr uint16_t kAmdPciVendorId = 0x1022;
+
+/// @brief Reads the PCI vendor ID from the sysfs device directory @p sysfs_device_path.
+///
+/// @param[in] sysfs_device_path sysfs directory holding the device's attributes
+/// @param[out] vendor_id PCI vendor ID read from that directory
+static hsa_status_t ReadVendorId(const std::string& sysfs_device_path, uint16_t* vendor_id) {
+  const std::string vendor_id_file = sysfs_device_path + "/vendor";
+
+  // Vendor ID is in hex, with a "0x" prefix.
+  std::ifstream is(vendor_id_file);
+  if (!is.good() || !(is >> std::hex >> *vendor_id)) {
     return HSA_STATUS_ERROR;
   }
   return HSA_STATUS_SUCCESS;
@@ -1396,6 +1418,15 @@ static hsa_status_t ReadDeviceType(const std::string& sysfs_device_path, int* de
 
 bool XdnaDriver::IsSupportedDevice() const {
   const std::string sysfs_device_path = std::string(sysfs_path) + "/" + devnode_name_ + "/device";
+
+  // Accel device nodes belong to other vendors' drivers too, and a PCI device ID is unique only
+  // within its vendor, so the vendor is checked as well as the device.
+  uint16_t vendor_id = 0;
+  if (ReadVendorId(sysfs_device_path, &vendor_id) != HSA_STATUS_SUCCESS ||
+      vendor_id != kAmdPciVendorId) {
+    return false;
+  }
+
   uint16_t device_id = 0;
   if (ReadDeviceId(sysfs_device_path, &device_id) != HSA_STATUS_SUCCESS) {
     return false;

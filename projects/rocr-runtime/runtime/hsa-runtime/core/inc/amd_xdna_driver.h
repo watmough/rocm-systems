@@ -43,6 +43,7 @@
 #ifndef HSA_RUNTIME_CORE_INC_AMD_XDNA_DRIVER_H_
 #define HSA_RUNTIME_CORE_INC_AMD_XDNA_DRIVER_H_
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -282,14 +283,16 @@ public:
   }
 
  private:
-  /// @brief Whether the device behind this driver is one this runtime supports, judged from
-  /// sysfs alone so that discovery does not resume a suspended device.
+  /// @brief Whether the device behind this driver is an AMD device this runtime supports,
+  /// judged from the PCI vendor and device IDs in sysfs so that discovery does not resume a
+  /// suspended device.
   bool IsSupportedDevice() const;
 
   /// @brief Queries the driver version and records it for Version().
   ///
-  /// Only QueryKernelModeDriver() calls this. Discovery does not, because the query can resume
-  /// a suspended device, so Version() reports no version unless a caller has asked for one.
+  /// Reached through QueryKernelModeDriver(). AieAgent::GetGeometry asks the first time the
+  /// device is needed. Discovery does not ask, because the query can resume a suspended device,
+  /// so Version() reports no version until then.
   hsa_status_t QueryDriverVersion();
 
   /// @brief Creates the dev heap if this device has one and it does not exist yet.
@@ -302,10 +305,10 @@ public:
   /// @brief Allocate device accessible heap (dev heap) space. Call through EnsureDeviceHeap().
   hsa_status_t InitDeviceHeap() const;
 
-  /// @brief Free device accessible heap (dev heap) space.
+  /// @brief Free device accessible heap (dev heap) space. The caller holds @ref dev_heap_lock_.
   hsa_status_t FreeDeviceHeap() const;
 
-  /// @brief Guards creation of the dev heap.
+  /// @brief Guards creation and release of the dev heap.
   mutable std::mutex dev_heap_lock_;
 
   /// @brief Whether EnsureDeviceHeap() has completed.
@@ -318,7 +321,10 @@ public:
 
   /// @brief The aligned device heap mapping, of size @ref dev_heap_size and alignment
   /// @ref dev_heap_alignment. Null until EnsureDeviceHeap() has run.
-  mutable void* dev_heap_vaddr = nullptr;
+  ///
+  /// Atomic because it is read without @ref dev_heap_lock_, to tell dev heap addresses from
+  /// others when memory is freed, while another thread may be creating the heap.
+  mutable std::atomic<void*> dev_heap_vaddr{nullptr};
 
   /// @brief Whether this device uses a dev heap. Set by Init(); see @ref HasDevHeap.
   bool has_dev_heap_ = false;

@@ -113,13 +113,15 @@ public:
  /// @brief Reports the array geometry of this agent.
  ///
  /// The first call queries the device, which resumes it if it is suspended and can take over
- /// 100 ms; later calls return the values it recorded. A query that fails is reported to the
- /// caller and made again by the next call.
+ /// 100 ms; later calls return the values it recorded. That first call also asks the driver for
+ /// its version, which checks that the driver answers and records the version for
+ /// Driver::Version(). A query that fails is reported to the caller and made again by the next
+ /// call.
  ///
  /// @param[out] num_cols number of array columns a hardware context on this agent can be given;
  /// may be null
  /// @param[out] num_core_rows number of core tiles in each column; may be null
- hsa_status_t GetGeometry(uint32_t* num_cols, uint32_t* num_core_rows) const;
+ hsa_status_t GetGeometry(uint32_t* num_cols, uint32_t* num_core_rows);
 
  /// @brief Epoch incremented when a code object with PdiInsts PDIs is destroyed.
  /// Queues clear their PDI caches when this changes, because freed BO handles may be reused.
@@ -151,11 +153,11 @@ private:
 
   /// @brief Node properties. NumArrays, NumCUPerArray and NumNeuralCores are zero until
   /// GetGeometry() has succeeded, which sets them under @ref geometry_lock_.
-  mutable HsaNodeProperties node_props_;
+  HsaNodeProperties node_props_;
   /// @brief Guards the geometry fields of @ref node_props_ and @ref geometry_known_.
-  mutable std::mutex geometry_lock_;
+  std::mutex geometry_lock_;
   /// @brief Whether the geometry has been queried successfully.
-  mutable bool geometry_known_ = false;
+  bool geometry_known_ = false;
   /// @brief node_props_.AMDName for use as the agent's hsaco arch name.
   std::string_view arch_name_;
   /// @brief Number of code objects destroyed on this agent.
