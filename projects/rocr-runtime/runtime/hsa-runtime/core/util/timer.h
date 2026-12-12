@@ -148,10 +148,7 @@ class fast_clock {
 
 #if defined(__x86_64__) || defined(_M_X64)
   static __forceinline raw_rep raw_now() { return __rdtsc(); }
-  static __forceinline raw_frequency raw_freq() {
-    tick_period_ps();
-    return freq;
-  }
+  static __forceinline raw_frequency raw_freq() { return 1e12 / tick_period_ps(); }
 #else
   static __forceinline raw_rep raw_now() {
     struct timespec ts;
@@ -162,23 +159,16 @@ class fast_clock {
 #endif
 
  private:
-  // Picoseconds per raw tick. Zero until the first use calibrates the clock:
-  // loading the library only records an anchor reading, so that processes pay
-  // no calibration delay at load time (see calibrate()).
+  // Picoseconds per raw tick, or zero while the clock is not calibrated. The
+  // first call that needs the period calibrates the clock, so a process pays
+  // for calibration only if it uses the clock.
   static std::atomic<double> period_ps;
-  static raw_frequency freq;
 
   static __forceinline double tick_period_ps() {
     const double p = period_ps.load(std::memory_order_relaxed);
     return (p != 0.0) ? p : calibrate();
   }
   static double calibrate();
-
-  class init {
-   public:
-    init();
-  };
-  static init fast_clock_init;
 };
 }   //  namespace timer
 }   //  namespace rocr

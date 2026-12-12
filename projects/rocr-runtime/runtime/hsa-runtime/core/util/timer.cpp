@@ -55,16 +55,16 @@ accurate_clock::init::init() {
 
 namespace {
 
-// One correlated reading of the accurate clock and the fast clock.
+// One reading of the fast clock, bracketed by two readings of the accurate
+// clock.
 struct ClockSample {
-  double seconds;              // accurate clock, in seconds
-  fast_clock::raw_rep raw;     // fast clock, in raw ticks
-  double uncertainty;          // width of the bracket around the raw reading, in seconds
+  double seconds;           // accurate clock at the middle of the bracket
+  fast_clock::raw_rep raw;  // fast clock
+  double width;             // time between the two accurate readings, in seconds
 };
 
-// Reads the fast clock bracketed by two accurate clock readings and keeps the
-// tightest of a few attempts. This protects against a thread switch landing
-// between the readings.
+// Takes a few bracketed readings and keeps the one with the narrowest bracket,
+// which is the one least disturbed by an interrupt or a thread switch.
 ClockSample TakeSample() {
   const double accurate_period = 1.0 / double(os::AccurateClockFrequency());
   ClockSample best = {0.0, 0, 1e30};
@@ -75,67 +75,64 @@ ClockSample TakeSample() {
     std::atomic_signal_fence(std::memory_order_acq_rel);
     const uint64_t t1 = os::ReadAccurateClock();
     const double width = double(t1 - t0) * accurate_period;
-    if (width < best.uncertainty) {
+    if (width < best.width) {
       best.seconds = (double(t0) + double(t1 - t0) * 0.5) * accurate_period;
       best.raw = r;
-      best.uncertainty = width;
+      best.width = width;
     }
   }
   return best;
 }
 
-// The reading taken when the library was loaded. Calibration measures the fast
-// clock against the accurate clock over the time elapsed since this anchor.
-ClockSample anchor = {0.0, 0, 0.0};
-bool anchor_valid = false;
+std::mutex calibration_lock;
 
-std::mutex& CalibrationLock() {
-  static std::mutex lock;
-  return lock;
-}
+// Shortest interval the fast clock is measured over.
+constexpr double kMinWindowSeconds = 1e-3;
 
-// Shortest interval the fast clock is measured over. The readings at each end
-// are good to well under a microsecond, so this bounds the frequency error to
-// the order of 1e-4, the same as the fixed one millisecond windows used before.
-const double kMinBaselineSeconds = 1e-3;
+// A measurement is accepted when the brackets at its two ends are together no
+// wider than this fraction of the interval between them. Where the fast clock
+// was read inside each bracket is unknown, so this bounds the relative error
+// of the measured period.
+constexpr double kMaxRelativeError = 1e-3;
+
+// Fewest fast clock ticks an accepted interval may span.
+constexpr fast_clock::raw_rep kMinTicks = 1000;
 
 }  // namespace
 
-// Records the anchor reading. This used to calibrate the fast clock by spinning
-// on the accurate clock for ten one-millisecond windows, which every process
-// that loads the runtime paid before reaching main(), whether or not it ever
-// waited on a signal. The elapsed time needed for calibration is now simply the
-// time between loading the library and first using the clock.
-fast_clock::init::init() {
-  std::lock_guard<std::mutex> guard(CalibrationLock());
-  if (!anchor_valid) {
-    anchor = TakeSample();
-    anchor_valid = true;
-  }
-}
-
-// Calibrates the fast clock using the accurate clock. Called on first use.
+// Measures the fast clock's tick period against the accurate clock by spinning
+// for a short interval, and records it. Runs once, in the first thread that
+// needs the period; a thread that needs it meanwhile waits for the result.
+//
+// The whole measurement is made here, in one go. A measurement spread from an
+// earlier point (library load, say) to the first use would cost no spinning,
+// but that span can include a system suspend, during which the accurate clock
+// stops and the fast clock may not.
 double fast_clock::calibrate() {
-  std::lock_guard<std::mutex> guard(CalibrationLock());
+  std::lock_guard<std::mutex> guard(calibration_lock);
   double period = period_ps.load(std::memory_order_relaxed);
   if (period != 0.0) return period;
 
-  // Reached before this file's static initializers ran: start the baseline now.
-  if (!anchor_valid) {
-    anchor = TakeSample();
-    anchor_valid = true;
+  double window = kMinWindowSeconds;
+  for (;;) {
+    const ClockSample begin = TakeSample();
+    ClockSample end;
+    do {
+      end = TakeSample();
+    } while (end.seconds - begin.seconds < window);
+
+    const double elapsed = end.seconds - begin.seconds;
+    if ((end.raw > begin.raw) && (end.raw - begin.raw >= kMinTicks) &&
+        (begin.width + end.width <= elapsed * kMaxRelativeError)) {
+      period = 1e12 * elapsed / double(end.raw - begin.raw);
+      break;
+    }
+
+    // A reading was disturbed or the fast clock is too coarse for this
+    // interval: measure again over a longer one.
+    window += window;
   }
 
-  // In the usual case the runtime has been initializing for milliseconds and
-  // this loop takes a single reading. Otherwise spin out the rest of the
-  // baseline, as the old load-time calibration always did.
-  ClockSample end;
-  do {
-    end = TakeSample();
-  } while ((end.seconds - anchor.seconds < kMinBaselineSeconds) || (end.raw <= anchor.raw));
-
-  fast_clock::freq = double(end.raw - anchor.raw) / (end.seconds - anchor.seconds);
-  period = 1e12 / fast_clock::freq;
   period_ps.store(period, std::memory_order_relaxed);
   return period;
 }
@@ -145,7 +142,5 @@ accurate_clock::raw_frequency accurate_clock::freq;
 accurate_clock::init accurate_clock::accurate_clock_init;
 
 std::atomic<double> fast_clock::period_ps(0.0);
-fast_clock::raw_frequency fast_clock::freq;
-fast_clock::init fast_clock::fast_clock_init;
 }   //  namespace timer
 }   //  namespace rocr
