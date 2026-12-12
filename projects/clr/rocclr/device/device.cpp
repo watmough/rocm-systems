@@ -863,20 +863,21 @@ Device::BlitProgram::~BlitProgram() {
   }
 }
 
-// On-disk cache of the built blit program.
+// On-disk cache of the built blit program, used by the HIP runtime on Linux.
 //
-// The blit kernels are compiled from OpenCL C source the first time a queue is created. Their
-// source and options are fixed for a given runtime, compiler and device, so the resulting code
-// object is the same in every process. Compiling it costs several milliseconds when Comgr's own
-// cache hits and far more when it does not; creating the program from a saved code object, the
-// way a precompiled HIP module is loaded, avoids the compiler entirely.
+// The blit kernels are compiled from OpenCL C source the first time a queue is created. The code
+// object that produces depends on the runtime, the compiler, the device and a few device
+// settings, and each cache entry is keyed by those (see BlitCacheFile). Compiling costs several
+// milliseconds when Comgr's own cache hits and far more when it does not. Creating the program
+// from a saved code object, the way a precompiled HIP module is loaded, skips the compile and
+// link steps; Comgr is still used to read the code object's metadata.
 namespace {
 
 constexpr char kBlitCacheMagic[8] = {'R', 'O', 'C', 'B', 'L', 'I', 'T', '1'};
 
 struct BlitCacheHeader {
   char magic[8];
-  uint64_t key_check;     //!< Second, independent hash of the key material
+  uint64_t key_check;     //!< Second hash of the key material, from a different starting value
   uint64_t payload_size;  //!< Size of the code object that follows
   uint64_t payload_hash;  //!< Hash of the code object, to catch truncated or damaged files
 };
@@ -948,8 +949,7 @@ bool ReadBlitCache(const std::string& file, uint64_t key_check, std::vector<char
   struct stat st;
   BlitCacheHeader header;
   if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == ::geteuid() &&
-      (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 &&
-      static_cast<size_t>(st.st_size) > sizeof(header) &&
+      (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 && static_cast<size_t>(st.st_size) > sizeof(header) &&
       ::read(fd, &header, sizeof(header)) == static_cast<ssize_t>(sizeof(header)) &&
       memcmp(header.magic, kBlitCacheMagic, sizeof(kBlitCacheMagic)) == 0 &&
       header.key_check == key_check &&
@@ -1005,8 +1005,10 @@ void WriteBlitCache(const std::string& file, uint64_t key_check, const void* ima
 std::string BlitCacheFile(const amd::Device& device, const std::string& kernels,
                           const std::string& options, uint64_t* key_check) {
 #if defined(__linux__)
+  // The OpenCL runtime adds options taken from the device's properties when it compiles
+  // (Program::ProcessOptions), which the key below does not cover, so only HIP uses the cache.
   // A dump of the blit kernels comes from compiling them.
-  if (!ROC_BLIT_PROGRAM_CACHE || GPU_DUMP_BLIT_KERNELS) {
+  if (!amd::IS_HIP || !ROC_BLIT_PROGRAM_CACHE || GPU_DUMP_BLIT_KERNELS) {
     return std::string();
   }
   const std::string dir = BlitCacheDir();
@@ -1014,8 +1016,10 @@ std::string BlitCacheFile(const amd::Device& device, const std::string& kernels,
     return std::string();
   }
 
-  // Everything the code object depends on: this runtime, the compiler with the device libraries
-  // it links in, the target, the options and the source.
+  // The key covers what a HIP build of the blit program depends on: this runtime, the Comgr
+  // library (which carries the compiler and the device libraries), the target, the device
+  // settings that device::Program turns into compiler options, the options and the source.
+  // A setting that comes to affect how the blit program is compiled has to be added here.
   std::string key = "rocclr blit program\n" AMD_PLATFORM_INFO "\n";
   Dl_info self;
   if (::dladdr(reinterpret_cast<const void*>(&Fnv1a64), &self) != 0) {
@@ -1026,7 +1030,8 @@ std::string BlitCacheFile(const amd::Device& device, const std::string& kernels,
   amd::Comgr::get_version(&comgr_major, &comgr_minor);
   key += std::to_string(comgr_major) + "." + std::to_string(comgr_minor) + "\n";
   key += device.isa().isaName();
-  key += '\n';
+  key += device.settings().enableWgpMode_ ? "\nwgp" : "\ncumode";
+  key += device.settings().lcWavefrontSize64_ ? "\nwave64\n" : "\nwave32\n";
   key += options;
   key += '\n';
   key += kernels;
@@ -1088,7 +1093,7 @@ bool Device::BlitProgram::create(amd::Device* device, const std::string& extraKe
           program_->load()) {
         return true;
       }
-      // The entry could not be used. Drop it and build from source.
+      // The code object in the entry could not be used. Drop it and build from source.
       ClPrint(amd::LOG_INFO, amd::LOG_KERN, "Ignoring unusable blit program cache entry %s",
               cache_file.c_str());
       if (program_ != nullptr) {
@@ -1103,8 +1108,8 @@ bool Device::BlitProgram::create(amd::Device* device, const std::string& extraKe
   // Create a program with all blit kernels
   program_ = new Program(*context_, kernels.c_str(), Program::OpenCL_C);
   if (program_ == nullptr) {
-    ClPrint(amd::LOG_DETAIL_DEBUG, amd::LOG_KERN,
-             "Program creation for Kernel: %s failed", kernels.c_str());
+    ClPrint(amd::LOG_DETAIL_DEBUG, amd::LOG_KERN, "Program creation for Kernel: %s failed",
+            kernels.c_str());
     return false;
   }
 
