@@ -65,23 +65,28 @@ class XdnaDriver final : public core::Driver {
 public:
   XdnaDriver(std::string devnode_name);
 
-  /// @brief Determine if the xdna-driver is present on the system and attempt to open it if found.
+  /// @brief Opens the first accel device node that sysfs identifies as a supported XDNA device.
+  ///
+  /// Nothing is queried from the device itself, so discovery does not resume a suspended one.
   ///
   /// @param[out] driver object
   static hsa_status_t DiscoverDriver(std::unique_ptr<core::Driver>& driver);
 
-  /// @brief Returns the size of the dev heap in bytes. This is the size reserved when a dev heap
-  /// exists on this device; check @ref HasDevHeap first, since UMQ (AIE4) devices have none.
+  /// @brief Returns the size of the dev heap in bytes. This is the size reserved for a device
+  /// that uses a dev heap; check @ref HasDevHeap first, since UMQ (AIE4) devices have none.
   static uint64_t GetDevHeapByteSize();
 
-  /// @brief Returns whether this device has a dev heap. KMQ (aie2/aie2p) devices do; UMQ (AIE4)
+  /// @brief Returns whether this device uses a dev heap. KMQ (aie2/aie2p) devices do; UMQ (AIE4)
   /// devices do not, since the kernel driver rejects AMDXDNA_BO_DEV_HEAP creation for them.
+  ///
+  /// This is a property of the device type. The heap itself is created when it is first needed
+  /// (see EnsureDeviceHeap), so a true result does not mean that it exists yet.
   bool HasDevHeap() const { return has_dev_heap_; }
 
   /// @brief Queries the AIE array geometry from the device.
   ///
-  /// Unlike the node properties read from sysfs, this resumes a suspended device, so it is kept
-  /// out of topology discovery and called when an AIE agent first needs the values.
+  /// Unlike the node properties read from sysfs, this can resume a suspended device, so it is
+  /// kept out of topology discovery; AieAgent::GetGeometry calls it when first asked.
   ///
   /// @param[in] device_id PCI device ID of the node
   /// @param[out] num_arrays number of array columns a hardware context can be given
@@ -281,7 +286,10 @@ public:
   /// sysfs alone so that discovery does not resume a suspended device.
   bool IsSupportedDevice() const;
 
-  /// @brief Queries the driver version and updates internal state.
+  /// @brief Queries the driver version and records it for Version().
+  ///
+  /// Only QueryKernelModeDriver() calls this. Discovery does not, because the query can resume
+  /// a suspended device, so Version() reports no version unless a caller has asked for one.
   hsa_status_t QueryDriverVersion();
 
   /// @brief Creates the dev heap if this device has one and it does not exist yet.
@@ -312,7 +320,7 @@ public:
   /// @ref dev_heap_alignment. Null until EnsureDeviceHeap() has run.
   mutable void* dev_heap_vaddr = nullptr;
 
-  /// @brief Whether this device has a dev heap. Set by Init(); see @ref HasDevHeap.
+  /// @brief Whether this device uses a dev heap. Set by Init(); see @ref HasDevHeap.
   bool has_dev_heap_ = false;
 
   /// @brief Device heap size in bytes.

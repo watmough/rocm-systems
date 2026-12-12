@@ -813,7 +813,7 @@ struct DeviceBuffer {
 
 /// @brief Creates a device BO carved from the driver's device heap.
 ///
-/// A dev-heap BO's VA is carved from the mapping @ref XdnaDriver::InitDeviceHeap already made, so
+/// A dev-heap BO's VA is carved from the mapping @ref XdnaDriver::EnsureDeviceHeap has made, so
 /// there is no mmap here and @ref DestroyBOHandle leaves that mapping intact.
 ///
 /// @param[in] fd driver file descriptor
@@ -1296,11 +1296,11 @@ hsa_status_t XdnaDriver::DiscoverDriver(std::unique_ptr<core::Driver>& driver) {
     auto tmp_driver = std::make_unique<XdnaDriver>(std::string(devnode_prefix) + std::to_string(i));
     if (tmp_driver->Open() == HSA_STATUS_SUCCESS) {
       // Recognize the device from sysfs alone. Discovery runs in every process that initializes
-      // the runtime, most of which never use the NPU, and the NPU is normally runtime suspended:
-      // any DRM_IOCTL_AMDXDNA_GET_INFO resumes it, which blocks for over 100 ms. Everything that
-      // needs the device powered is deferred until an AIE agent is actually used.
+      // the runtime, most of which never use the NPU, and an idle NPU is runtime suspended. A
+      // DRM_IOCTL_AMDXDNA_GET_INFO can resume it, and a resume is slow (over 100 ms where it
+      // was measured), so nothing is asked of the device until an AIE agent is actually used.
       if (tmp_driver->IsSupportedDevice()) {
-        // XDNADriver supports only one XDNA device. Once found, the driver is initialized.
+        // XdnaDriver supports only one XDNA device, so the first supported one is used.
         driver = std::move(tmp_driver);
         return HSA_STATUS_SUCCESS;
       } else {
@@ -1462,8 +1462,8 @@ hsa_status_t XdnaDriver::GetSystemProperties(HsaSystemProperties& sys_props) con
 
 hsa_status_t XdnaDriver::GetNodeProperties(HsaNodeProperties& node_props, uint32_t node_id) const {
   // Everything here comes from sysfs, which can be read without resuming the device. The array
-  // geometry (NumArrays, NumCUPerArray, NumNeuralCores) needs a query that does resume it, so it
-  // is left at zero here and AieAgent fetches it through GetAieGeometry() when first needed.
+  // geometry (NumArrays, NumCUPerArray, NumNeuralCores) needs a query that can resume it, so it
+  // is not set here; AieAgent::GetGeometry fetches it through GetAieGeometry() when first asked.
   const std::string sysfs_device_path = std::string(sysfs_path) + "/" + devnode_name_ + "/device";
 
   uint16_t device_id = 0;
@@ -1591,7 +1591,7 @@ hsa_status_t XdnaDriver::AllocateMemory(const core::MemoryRegion& mem_region,
       }
     }
   } else {
-    /// This is dev heap and is already mapped. See InitDeviceHeap().
+    /// This is dev heap and is already mapped: EnsureDeviceHeap() ran above.
     bo_handle.vaddr = reinterpret_cast<void*>(get_bo_info_args.vaddr);
   }
 

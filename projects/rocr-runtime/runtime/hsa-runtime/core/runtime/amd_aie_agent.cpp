@@ -86,20 +86,25 @@ AieAgent::~AieAgent() {
   regions_.clear();
 }
 
-void AieAgent::EnsureGeometry() const {
-  std::call_once(geometry_once_, [this]() {
+hsa_status_t AieAgent::GetGeometry(uint32_t* num_cols, uint32_t* num_core_rows) const {
+  std::lock_guard<std::mutex> guard(geometry_lock_);
+  if (!geometry_known_) {
     uint32_t num_arrays = 0;
     uint32_t num_cus_per_array = 0;
     const auto& xdna_driver = static_cast<const XdnaDriver&>(driver());
-    if (xdna_driver.GetAieGeometry(node_props_.DeviceId, &num_arrays, &num_cus_per_array) !=
-        HSA_STATUS_SUCCESS) {
-      assert(false && "Failed to query the AIE array geometry.");
-      return;
+    const hsa_status_t status =
+        xdna_driver.GetAieGeometry(node_props_.DeviceId, &num_arrays, &num_cus_per_array);
+    if (status != HSA_STATUS_SUCCESS) {
+      return status;
     }
     node_props_.NumArrays = num_arrays;
     node_props_.NumCUPerArray = num_cus_per_array;
     node_props_.NumNeuralCores = num_arrays * num_cus_per_array;
-  });
+    geometry_known_ = true;
+  }
+  if (num_cols != nullptr) *num_cols = node_props_.NumArrays;
+  if (num_core_rows != nullptr) *num_core_rows = node_props_.NumCUPerArray;
+  return HSA_STATUS_SUCCESS;
 }
 
 hsa_status_t AieAgent::VisitRegion(bool include_peer,
