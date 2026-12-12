@@ -38,11 +38,13 @@ extern void PalDeviceUnload();
 #endif
 
 #if defined(__linux__)
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <link.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 #include <vector>
@@ -871,6 +873,10 @@ Device::BlitProgram::~BlitProgram() {
 // milliseconds when Comgr's own cache hits and far more when it does not. Creating the program
 // from a saved code object, the way a precompiled HIP module is loaded, skips the compile and
 // link steps; Comgr is still used to read the code object's metadata.
+//
+// ROC_BLIT_PROGRAM_CACHE=0 or AMD_COMGR_CACHE=0 turns the cache off. Entries that have not been
+// used for a month are removed when a new one is written.
+#if defined(__linux__)
 namespace {
 
 constexpr char kBlitCacheMagic[8] = {'R', 'O', 'C', 'B', 'L', 'I', 'T', '1'};
@@ -890,7 +896,16 @@ uint64_t Fnv1a64(const void* data, size_t size, uint64_t hash) {
   return hash;
 }
 
-#if defined(__linux__)
+//! An entry that was last built or used longer ago than this is removed when another entry is
+//! written. Entries go out of use when the runtime or the compiler is replaced.
+constexpr time_t kBlitCacheEntryMaxAgeSeconds = 30 * 24 * 60 * 60;
+
+//! An entry that is used is marked as used at most this often, by setting its modification time.
+constexpr time_t kBlitCacheTouchIntervalSeconds = 24 * 60 * 60;
+
+//! A temporary file older than this was left behind by a process that died while writing it.
+constexpr time_t kBlitCacheTempMaxAgeSeconds = 60 * 60;
+
 //! Appends the path, size and modification time of a loaded library to the key, so that
 //! installing a different runtime or compiler build invalidates the cache.
 void AppendFileIdentity(const char* path, std::string* key) {
@@ -963,6 +978,10 @@ bool ReadBlitCache(const std::string& file, uint64_t key_check, std::vector<char
     }
     ok = (done == image->size()) &&
          (Fnv1a64(image->data(), image->size(), 0xcbf29ce484222325ull) == header.payload_hash);
+    // Record that the entry is in use, so that PruneBlitCache keeps it.
+    if (ok && (::time(nullptr) - st.st_mtime > kBlitCacheTouchIntervalSeconds)) {
+      ::futimens(fd, nullptr);
+    }
   }
   ::close(fd);
   return ok;
@@ -998,17 +1017,50 @@ void WriteBlitCache(const std::string& file, uint64_t key_check, const void* ima
     ::unlink(temp.c_str());
   }
 }
-#endif  // defined(__linux__)
+
+//! Removes what is no longer of use from the cache directory holding @p file: entries that have
+//! not been built or used for kBlitCacheEntryMaxAgeSeconds, and temporary files left behind by
+//! processes that died while writing. Only regular files owned by the caller and named like
+//! cache entries are touched.
+void PruneBlitCache(const std::string& file) {
+  const std::string dir_name = file.substr(0, file.rfind('/'));
+  DIR* dir = ::opendir(dir_name.c_str());
+  if (dir == nullptr) {
+    return;
+  }
+  const int dir_fd = ::dirfd(dir);
+  const time_t now = ::time(nullptr);
+  while (const struct dirent* entry = ::readdir(dir)) {
+    const char* name = entry->d_name;
+    if (strncmp(name, "blit-", 5) != 0) {
+      continue;
+    }
+    struct stat st;
+    if (::fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != ::geteuid()) {
+      continue;
+    }
+    const bool is_temp = strstr(name, ".tmp.") != nullptr;
+    const time_t max_age = is_temp ? kBlitCacheTempMaxAgeSeconds : kBlitCacheEntryMaxAgeSeconds;
+    if (now - st.st_mtime > max_age) {
+      ::unlinkat(dir_fd, name, 0);
+    }
+  }
+  ::closedir(dir);
+}
 
 //! Names the cache entry for this source, these options and this device. Returns an empty string
 //! if the cache is not to be used.
 std::string BlitCacheFile(const amd::Device& device, const std::string& kernels,
                           const std::string& options, uint64_t* key_check) {
-#if defined(__linux__)
   // The OpenCL runtime adds options taken from the device's properties when it compiles
   // (Program::ProcessOptions), which the key below does not cover, so only HIP uses the cache.
   // A dump of the blit kernels comes from compiling them.
   if (!amd::IS_HIP || !ROC_BLIT_PROGRAM_CACHE || GPU_DUMP_BLIT_KERNELS) {
+    return std::string();
+  }
+  // AMD_COMGR_CACHE=0 is how a user asks for every compilation to be done afresh.
+  if (amd::Os::getEnvironment("AMD_COMGR_CACHE") == "0") {
     return std::string();
   }
   const std::string dir = BlitCacheDir();
@@ -1041,12 +1093,10 @@ std::string BlitCacheFile(const amd::Device& device, const std::string& kernels,
   char name[32];
   snprintf(name, sizeof(name), "blit-%016llx", static_cast<unsigned long long>(name_hash));
   return dir + "/" + name;
-#else
-  return std::string();
-#endif
 }
 
 }  // namespace
+#endif  // defined(__linux__)
 
 // ================================================================================================
 bool Device::BlitProgram::create(amd::Device* device, const std::string& extraKernels,
@@ -1079,17 +1129,21 @@ bool Device::BlitProgram::create(amd::Device* device, const std::string& extraKe
   opt += " -fsanitize=address ";
 #endif
 
+#if defined(__linux__)
   // Start from the code object an earlier process built, if there is one.
   uint64_t cache_key_check = 0;
   const std::string cache_file = BlitCacheFile(*device, kernels, opt, &cache_key_check);
-#if defined(__linux__)
   if (!cache_file.empty()) {
     std::vector<char> image;
     if (ReadBlitCache(cache_file, cache_key_check, &image)) {
+      // Build the device program added here, rather than a second one made from the same image.
+      constexpr bool kOptionChangeable = false;
+      constexpr bool kNewDevProg = false;
       program_ = new Program(*context_, Program::Binary);
       if ((program_ != nullptr) &&
           (program_->addDeviceProgram(*device, image.data(), image.size()) == CL_SUCCESS) &&
-          (program_->build(devices, opt.c_str(), nullptr, nullptr, false) == CL_SUCCESS) &&
+          (program_->build(devices, opt.c_str(), nullptr, nullptr, kOptionChangeable,
+                           kNewDevProg) == CL_SUCCESS) &&
           program_->load()) {
         return true;
       }
@@ -1132,6 +1186,7 @@ bool Device::BlitProgram::create(amd::Device* device, const std::string& extraKe
       const device::Program::binary_t binary = dev_program->binary();
       if ((binary.first != nullptr) && (binary.second != 0)) {
         WriteBlitCache(cache_file, cache_key_check, binary.first, binary.second);
+        PruneBlitCache(cache_file);
       }
     }
   }
